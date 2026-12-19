@@ -75,7 +75,7 @@ Read multiple potentially useful files in parallel in one response."""
         """
         resolve = Path.resolve
         if os.name == "nt":
-            from ._windows_read import _resolve
+            from ._windows_read import _native_path, _resolve
 
             resolve = _resolve
         resolved_path = resolve(path)
@@ -83,7 +83,10 @@ Read multiple potentially useful files in parallel in one response."""
             root = Path(value).expanduser()
             if not root.is_absolute() and self.working_dir:
                 root = Path(self.working_dir) / root
-            return resolve(root)
+            try:
+                return resolve(root)
+            except (OSError, RuntimeError):
+                raise PermissionError("Cannot verify read policy root") from None
 
         def contains(root, *, denial=False):
             if resolved_path.is_relative_to(root):
@@ -95,7 +98,13 @@ Read multiple potentially useful files in parallel in one response."""
                                    != unicodedata.normalize('NFC', str(root)).casefold()):
                     continue
                 try:
-                    if candidate.samefile(root):
+                    # Canonical comparison names omit the extended prefix, but
+                    # OS lookups must retain literal trailing dots/spaces.
+                    if os.name == "nt":
+                        same = Path(_native_path(candidate)).samefile(_native_path(root))
+                    else:
+                        same = candidate.samefile(root)
+                    if same:
                         return True
                 except OSError:
                     pass
@@ -416,7 +425,16 @@ Read multiple potentially useful files in parallel in one response."""
                 path = Path(self.working_dir) / path
 
         # Check if path is allowed for reading
-        if not self._is_allowed(path):
+        try:
+            allowed = self._is_allowed(path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Resolution errors can contain unrequested private policy paths.
+            error_msg = "Cannot verify read path or policy root"
+            return ToolResult(
+                success=False, output=error_msg,
+                error={"message": error_msg, "type": type(exc).__name__},
+            )
+        if not allowed:
             error_msg = f"Access denied: {file_path} is not within allowed read paths"
             return ToolResult(
                 success=False,

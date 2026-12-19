@@ -57,7 +57,7 @@ def _within(target, root):
 
 
 def _filesystem_path(path):
-    """Use one comparison spelling; accept extended DOS/UNC, not devices."""
+    """Normalize comparison spelling only, never before OS resolution."""
     value = str(path)
     if value.startswith("\\\\?\\"):
         tail = value[4:]
@@ -90,8 +90,13 @@ def _native_path(path):
 
 def _resolve(path, *, strict=False):
     try:
-        return _filesystem_path(_filesystem_path(path).resolve(strict=strict))
-    except OSError as exc:
+        original = Path(path)
+        _disk_path(original.absolute())  # Validate namespaces/ADS before resolution.
+        # Keep extended DOS/UNC semantics for long paths and literal trailing
+        # dots/spaces. Strip the prefix only from the resolved comparison name;
+        # all handle opens restore it with _native_path(), preserving components.
+        return _disk_path(original.resolve(strict=strict))
+    except (OSError, RuntimeError) as exc:
         # Policy paths are private. execute() serializes the exception message.
         if isinstance(exc, FileNotFoundError):
             raise FileNotFoundError("Windows read path is unavailable") from None
@@ -341,7 +346,7 @@ def _check_hardlinks(api, stack, pins, roots):
         # READ_ATTRIBUTES does not participate in sharing checks. Each sibling
         # needs a read-access pin of its OWN name to prevent unlink/rename of
         # that link while checking the rest (Windows sharing is name-specific).
-        siblings = _pin_chain(api, stack, _resolve(link, strict=True), payload=True)
+        siblings = _pin_chain(api, stack, _resolve(_native_path(link), strict=True), payload=True)
         if (_identity(siblings[-1].info) != _identity(leaf.info)
                 or any(_matches(siblings, root) for root in denials)):
             raise PermissionError("Access denied by read policy")

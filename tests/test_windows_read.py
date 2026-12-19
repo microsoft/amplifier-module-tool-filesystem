@@ -5,12 +5,14 @@ store or model delivery. RecordingMedia witnesses the unchanged stream contract.
 """
 
 import asyncio
+from contextlib import ExitStack
 import ctypes as C
 import io
 import os
 from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -305,12 +307,73 @@ async def test_native_extended_dos_and_long_paths(tmp_path, image, extended):
 
 
 @native
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", [".", " "])
+async def test_native_extended_literal_suffix_never_reads_ordinary_sibling(tmp_path, suffix):
+    ordinary = tmp_path / "file.txt"
+    ordinary.write_bytes(b"ordinary sibling")
+    target = Path(win._native_path(ordinary) + suffix)
+    # This must not silently resolve to the existing ordinary-name sibling.
+    with pytest.raises(FileNotFoundError):
+        win._resolve(target, strict=True)
+    media = RecordingMedia()
+    reader = ReadTool({"allowed_read_paths": [win._native_path(tmp_path)]}, coordinator(media))
+    assert not (await reader.execute({"file_path": str(target)})).success
+    assert media.calls == []
+
+    # NTFS also supports an ACTUAL distinct file with the literal suffix.
+    # Keep extended syntax for creation/removal; normal Win32 spelling trims it.
+    target.write_bytes(b"literal suffix file")
+    alias = Path(win._native_path(tmp_path / "alias") + suffix)
+    try:
+        resolved = win._resolve(target, strict=True)
+        assert str(resolved).endswith("file.txt" + suffix)
+        assert win._spelling(resolved) != win._spelling(win._resolve(ordinary, strict=True))
+        api = win._API()
+        handle = api.open(target, payload=True)
+        try:
+            assert win._spelling(api.final_path(handle)) == win._spelling(resolved)
+        finally:
+            api.close(handle)
+        # Exercise native hardlink-name re-resolution with the same suffix.
+        os.link(target, alias)
+        reader = ReadTool({"allowed_read_paths": [win._native_path(tmp_path)],
+                           "denied_read_paths": [str(ordinary)]}, coordinator())
+        result = await reader.execute({"file_path": str(target)})
+        assert result.success and result.output["content"] == "     1\tliteral suffix file", result
+        # Neither sibling can borrow the other's file-specific allow or deny.
+        reader = ReadTool({"allowed_read_paths": [str(ordinary)]}, coordinator())
+        assert not (await reader.execute({"file_path": str(target)})).success
+        reader = ReadTool({"denied_read_paths": [str(target)]}, coordinator())
+        result = await reader.execute({"file_path": str(ordinary)})
+        assert result.success and result.output["content"] == "     1\tordinary sibling", result
+    finally:
+        alias.unlink(missing_ok=True)
+        target.unlink()
+
+
+@native
 def test_native_extended_unc_normalization():
     # A remote SMB share is not a test prerequisite. Exercise the exact same
     # path conversion used by native final_path/open/policy comparisons.
     ordinary = Path(r"\\server\share\folder\image.png")
     assert win._disk_path(r"\\?\UNC\server\share\folder\image.png") == ordinary
     assert win._native_path(ordinary) == r"\\?\UNC\server\share\folder\image.png"
+
+
+@native
+@pytest.mark.parametrize("value", [
+    r"\\?\C:\folder\literal. ", r"\\?\UNC\server\share\folder\literal. ",
+])
+def test_native_extended_prefix_reaches_resolver_unchanged(value, monkeypatch):
+    calls = []
+    def resolve(path, *, strict):
+        calls.append(str(path))
+        assert strict
+        return path
+    monkeypatch.setattr(Path, "resolve", resolve)
+    assert str(win._resolve(value, strict=True)).endswith("literal. ")
+    assert calls == [value]
 
 
 @native
@@ -536,6 +599,80 @@ def test_native_policy_resolution_exception_does_not_disclose_private_path(tmp_p
         with reader._open_authorized(image):
             pytest.fail("unverifiable policy resolved")
     assert str(private) not in str(refusal.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+@pytest.mark.parametrize("policy", ["denied_read_paths", "allowed_read_paths"])
+async def test_private_policy_resolution_failure_is_sanitized_everywhere(tmp_path, monkeypatch, error, policy):
+    from amplifier_module_tool_filesystem import read as read_module
+
+    private = tmp_path / "unrequested-private-policy"
+    target = tmp_path / "image.png"
+    original = Path.resolve
+    observed = []
+    def unavailable(path, *args, **kwargs):
+        if path == private:
+            observed.append(path)
+            raise error(f"Symlink loop from '{private}'")
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "resolve", unavailable)
+    if os.name != "nt":
+        # Exercise Windows error handling on POSIX without changing pathlib's
+        # platform or requiring a Win32 API. Native tests retain real validation.
+        monkeypatch.setattr(win, "_disk_path", lambda path: path)
+        monkeypatch.setattr(read_module, "os", SimpleNamespace(name="nt"))
+    media = RecordingMedia()
+    reader = ReadTool({policy: [str(private)]}, coordinator(media))
+    root = win._Root(policy == "denied_read_paths", private, private, False)
+    with ExitStack() as stack:
+        checks = [
+            lambda: win._resolve(private),
+            lambda: win._snapshot_policy(reader, None, stack),
+            lambda: win._policy_unchanged(None, stack, [root]),
+            lambda: reader._is_allowed(target),
+        ]
+        for check in checks:
+            with pytest.raises(PermissionError) as refusal:
+                check()
+            assert refusal.value.__suppress_context__
+            assert str(private) not in "".join(traceback.format_exception(refusal.value))
+    result = await reader.execute({"file_path": str(target)})
+    assert not result.success
+    assert result.error["type"] == "PermissionError"
+    assert str(private) not in str(result)
+    assert len(observed) == 5  # Every resolution/ToolResult path was exercised.
+    assert media.calls == []
+    reader.coordinator.hooks.emit.assert_not_called()
+
+
+@native
+@pytest.mark.asyncio
+async def test_native_private_junction_loop_fails_closed_without_disclosure(tmp_path, image):
+    private, other = tmp_path / "unrequested-private-loop", tmp_path / "loop-peer"
+    junction(private, other)
+    junction(other, private)
+    try:
+        # Python <=3.12 raises RuntimeError; later versions may return the
+        # unresolved name in non-strict mode. Strict resolution must fail.
+        with pytest.raises((OSError, RuntimeError)):
+            private.resolve(strict=True)
+        reader = ReadTool({"denied_read_paths": [str(private)]}, coordinator(RecordingMedia()))
+        result = await reader.execute({"file_path": str(image)})
+        assert not result.success, result
+        assert str(private) not in str(result)
+        assert "unrequested-private-loop" not in str(result)
+        assert reader.coordinator.get_capability("").calls == []
+        try:
+            # Newer pathlib can retain the unresolved loop in non-strict
+            # mode. Its unknown identity must still disable media staging.
+            with reader._open_authorized(image) as (_, secure):
+                assert not secure
+        except (OSError, ValueError) as refusal:
+            assert str(private) not in "".join(traceback.format_exception(refusal))
+    finally:
+        private.rmdir()
+        other.rmdir()
 
 
 @native
