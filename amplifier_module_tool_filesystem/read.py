@@ -130,6 +130,12 @@ Read multiple potentially useful files in parallel in one response."""
         Platforms without directory-relative no-follow opens retain ordinary
         text reads, but must not enable the media path.
         """
+        if os.name == "nt":
+            from ._windows_read import open_authorized
+
+            with open_authorized(self, path) as opened:
+                yield opened
+            return
         policy = self._snapshot_policy()
         resolved = path.resolve(strict=True)
         if not self._is_allowed(resolved):
@@ -251,6 +257,13 @@ Read multiple potentially useful files in parallel in one response."""
     def _file_version(info):
         return (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
+    def _source_version(self, source):
+        if os.name == "nt":
+            from ._windows_read import source_version
+
+            return source_version(source)
+        return self._file_version(os.fstat(source.fileno()))
+
     @staticmethod
     def _image_kind(header: bytes) -> str | None:
         """Recognize image bytes, never infer a file's contents from its suffix.
@@ -305,14 +318,14 @@ Read multiple potentially useful files in parallel in one response."""
             )
             if not isinstance(readiness, dict) or readiness.get("enabled") is not True:
                 return self._image_unavailable(path, "session media delivery is not enabled")
-            before = os.fstat(source.fileno())
+            before = self._source_version(source)
             staged = await media.ingest(
                 {"stream": source, "mime": kind}, source_format="image-bytes",
                 origin=None, policy=None,
             )
             # The host-bound origin resolver supplies the actual call identity.
             # Tool arguments (including extra origin/id/policy fields) never do.
-            if self._file_version(before) != self._file_version(os.fstat(source.fileno())):
+            if before != self._source_version(source):
                 return self._image_unavailable(path, "source changed during image ingestion")
             ref = staged["value"]
             if (not isinstance(ref, dict) or staged["staged_refs"] != [ref]
