@@ -73,12 +73,17 @@ Read multiple potentially useful files in parallel in one response."""
         If allowed_read_paths is None, all reads are permitted (default).
         Otherwise, checks if path is within any allowed directory or its subdirectories.
         """
-        resolved_path = path.resolve()
+        resolve = Path.resolve
+        if os.name == "nt":
+            from ._windows_read import _resolve
+
+            resolve = _resolve
+        resolved_path = resolve(path)
         def resolve_policy(value):
             root = Path(value).expanduser()
             if not root.is_absolute() and self.working_dir:
                 root = Path(self.working_dir) / root
-            return root.resolve()
+            return resolve(root)
 
         def contains(root, *, denial=False):
             if resolved_path.is_relative_to(root):
@@ -318,15 +323,23 @@ Read multiple potentially useful files in parallel in one response."""
             )
             if not isinstance(readiness, dict) or readiness.get("enabled") is not True:
                 return self._image_unavailable(path, "session media delivery is not enabled")
-            before = self._source_version(source)
-            staged = await media.ingest(
-                {"stream": source, "mime": kind}, source_format="image-bytes",
-                origin=None, policy=None,
-            )
-            # The host-bound origin resolver supplies the actual call identity.
-            # Tool arguments (including extra origin/id/policy fields) never do.
-            if before != self._source_version(source):
-                return self._image_unavailable(path, "source changed during image ingestion")
+            with ExitStack() as stack:
+                if os.name == "nt":
+                    from ._windows_read import image_source
+
+                    try:
+                        source = stack.enter_context(image_source(source))
+                    except OSError:
+                        return self._image_unavailable(path, "image source is busy or unavailable")
+                before = self._source_version(source)
+                staged = await media.ingest(
+                    {"stream": source, "mime": kind}, source_format="image-bytes",
+                    origin=None, policy=None,
+                )
+                # The host-bound origin resolver supplies the actual call identity.
+                # Tool arguments (including extra origin/id/policy fields) never do.
+                if before != self._source_version(source):
+                    return self._image_unavailable(path, "source changed during image ingestion")
             ref = staged["value"]
             if (not isinstance(ref, dict) or staged["staged_refs"] != [ref]
                     or set(ref) != {"v", "session_id", "sha256", "mime", "bytes",

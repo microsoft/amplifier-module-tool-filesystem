@@ -39,7 +39,7 @@ def _identity(info):
 
 def _version(info):
     return (info.size_high, info.size_low, info.write.high, info.write.low,
-            info.creation.high, info.creation.low)
+            info.creation.high, info.creation.low, info.links)
 
 
 def _spelling(path):
@@ -56,6 +56,48 @@ def _within(target, root):
     return child[:len(parent)] == parent
 
 
+def _filesystem_path(path):
+    """Use one comparison spelling; accept extended DOS/UNC, not devices."""
+    value = str(path)
+    if value.startswith("\\\\?\\"):
+        tail = value[4:]
+        if re.match(r"^[A-Za-z]:\\", tail):
+            value = tail
+        elif tail[:4].upper() == "UNC\\":
+            value = "\\\\" + tail[4:]
+        else:
+            raise ValueError("Only filesystem disk paths can be read")
+    if value.startswith("\\\\.\\"):
+        raise ValueError("Only filesystem disk paths can be read")
+    return Path(value)
+
+
+def _disk_path(path):
+    path = _filesystem_path(path)
+    drive = path.drive
+    if (not path.is_absolute()
+            or not (re.fullmatch(r"[A-Za-z]:", drive)
+                    or re.fullmatch(r"\\\\[^\\:.?][^\\:]*\\[^\\:]+", drive))
+            or any(":" in part for part in path.parts[1:])):
+        raise ValueError("Only filesystem disk paths can be read")
+    return path
+
+
+def _native_path(path):
+    value = str(_disk_path(path))
+    return "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
+
+
+def _resolve(path, *, strict=False):
+    try:
+        return _filesystem_path(_filesystem_path(path).resolve(strict=strict))
+    except OSError as exc:
+        # Policy paths are private. execute() serializes the exception message.
+        if isinstance(exc, FileNotFoundError):
+            raise FileNotFoundError("Windows read path is unavailable") from None
+        raise PermissionError("Cannot verify Windows read path") from None
+
+
 class _API:
     def __init__(self):
         if os.name != "nt":
@@ -68,6 +110,11 @@ class _API:
             "GetFileInformationByHandle": (BOOL, [HANDLE, C.POINTER(FILE_INFO)]),
             "GetFinalPathNameByHandleW": (DWORD, [HANDLE, C.c_wchar_p, DWORD, DWORD]),
             "DuplicateHandle": (BOOL, [HANDLE, HANDLE, HANDLE, C.POINTER(HANDLE), DWORD, BOOL, DWORD]),
+            "ReOpenFile": (HANDLE, [HANDLE, DWORD, DWORD, DWORD]),
+            "GetVolumePathNameW": (BOOL, [C.c_wchar_p, C.c_wchar_p, DWORD]),
+            "FindFirstFileNameW": (HANDLE, [C.c_wchar_p, DWORD, C.POINTER(DWORD), C.c_wchar_p]),
+            "FindNextFileNameW": (BOOL, [HANDLE, C.POINTER(DWORD), C.c_wchar_p]),
+            "FindClose": (BOOL, [HANDLE]),
         }
         for name, (result, arguments) in signatures.items():
             function = getattr(kernel, name)
@@ -85,7 +132,7 @@ class _API:
         # Adding TRAVERSE makes directory pins deny delete/rename access.
         access = 0x80000000 if payload else 0x80 | (0x20 if directory else 0)
         handle = self.CreateFileW(
-            str(path), access, 3, None, 3, 0x02000000 | 0x00200000, None,
+            _native_path(path), access, 3, None, 3, 0x02000000 | 0x00200000, None,
         )  # SHARE_READ|WRITE, OPEN_EXISTING, BACKUP_SEMANTICS|OPEN_REPARSE_POINT
         if handle == INVALID_HANDLE_VALUE:
             raise C.WinError(C.get_last_error())
@@ -99,6 +146,14 @@ class _API:
         process = HANDLE(-1)  # GetCurrentProcess pseudo handle
         self._ok(self.DuplicateHandle(process, handle, process, C.byref(copied), 0, False, 2))
         return copied.value
+
+    def image_handle(self, handle):
+        # Handle-relative, NOT another pathname open. Reject existing writers
+        # and prevent new writers/deleters for the entire decode/staging await.
+        copied = self.ReOpenFile(handle, 0x80000000, 1, 0x00200000)
+        if copied == INVALID_HANDLE_VALUE:
+            raise PermissionError("Image source is busy or unavailable")
+        return copied
 
     def info(self, handle):
         if self.GetFileType(handle) != FILE_TYPE_DISK:
@@ -116,12 +171,35 @@ class _API:
         length = self.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
         if not length or length >= len(buffer):
             raise OSError("Cannot verify final Windows read path")
-        value = buffer.value
-        if value.startswith("\\\\?\\UNC\\"):
-            value = "\\\\" + value[8:]
-        elif value.startswith("\\\\?\\"):
-            value = value[4:]
-        return Path(value)
+        return _disk_path(buffer.value)
+
+    def hardlinks(self, path):
+        """Return the complete volume-relative link set, or refuse."""
+        volume = C.create_unicode_buffer(32768)
+        self._ok(self.GetVolumePathNameW(_native_path(path), volume, len(volume)))
+        root = _disk_path(volume.value)
+        buffer = C.create_unicode_buffer(32768)
+        length = DWORD(len(buffer))
+        handle = self.FindFirstFileNameW(_native_path(path), 0, C.byref(length), buffer)
+        if handle == INVALID_HANDLE_VALUE:
+            raise PermissionError("Cannot verify all source hardlinks")
+        try:
+            result = []
+            while True:
+                name = buffer.value
+                if not name.startswith("\\") or name.startswith("\\\\"):
+                    raise PermissionError("Cannot verify all source hardlinks")
+                link = _disk_path(root / name[1:])
+                if not _within(link, root):
+                    raise PermissionError("Cannot verify all source hardlinks")
+                result.append(link)
+                length.value = len(buffer)
+                if not self.FindNextFileNameW(handle, C.byref(length), buffer):
+                    if C.get_last_error() == 38:  # ERROR_HANDLE_EOF, not truncation
+                        return result
+                    raise PermissionError("Cannot verify all source hardlinks")
+        finally:
+            self._ok(self.FindClose(handle))
 
 
 @dataclass
@@ -143,12 +221,7 @@ def _check(api, pin):
 
 def _pin_chain(api, stack, resolved, *, payload=False):
     # No device namespaces, pipes, volume handles or alternate data streams.
-    drive = resolved.drive
-    if (not resolved.is_absolute()
-            or not (re.fullmatch(r"[A-Za-z]:", drive)
-                    or drive.startswith("\\\\") and drive.split("\\")[2] not in {".", "?"})
-            or any(":" in part for part in resolved.parts[1:])):
-        raise ValueError("Only filesystem disk paths can be read")
+    resolved = _disk_path(resolved)
     chain = [*reversed(resolved.parents), resolved]
     pins = []
     for index, item in enumerate(chain):
@@ -197,7 +270,7 @@ def _snapshot_policy(tool, api, stack):
             original = Path(value).expanduser()
             if not original.is_absolute() and tool.working_dir:
                 original = Path(tool.working_dir) / original
-            resolved = original.resolve()
+            resolved = _resolve(original)
             try:
                 pins = _pin_chain(api, stack, resolved)
             except FileNotFoundError:
@@ -212,7 +285,7 @@ def _snapshot_policy(tool, api, stack):
 
 def _policy_unchanged(api, stack, roots):
     for root in roots:
-        if _spelling(root.original.resolve()) != _spelling(root.resolved):
+        if _spelling(_resolve(root.original)) != _spelling(root.resolved):
             raise PermissionError("Read policy root changed")
         if root.pins:
             _verify_chain(api, root.pins)
@@ -228,32 +301,87 @@ def _policy_unchanged(api, stack, roots):
             raise PermissionError("Read policy root changed")
 
 
+def _matches(pins, root):
+    target = pins[-1].path
+    # Lexical membership alone must never grant access on Windows: pathlib
+    # compares Windows paths case-insensitively even in case-sensitive dirs.
+    if root.denial and _within(target, root.resolved):
+        return True
+    if root.pins:
+        identity = _identity(root.pins[-1].info)
+        return any(_identity(pin.info) == identity and (
+            root.denial or _spelling(pin.path) == _spelling(root.resolved)
+        ) for pin in pins)
+    return False
+
+
 def _authorized(tool, pins, roots):
     allowed = tool.allowed_read_paths is None
-    target = pins[-1].path
     for root in roots:
-        # Lexical membership alone must never grant access on Windows: pathlib
-        # compares Windows paths case-insensitively even in case-sensitive dirs.
-        matches = root.denial and _within(target, root.resolved)
-        if root.pins:
-            identity = _identity(root.pins[-1].info)
-            for pin in pins:
-                if _identity(pin.info) == identity and (
-                    root.denial or _spelling(pin.path) == _spelling(root.resolved)
-                ):
-                    matches = True
-        if matches:
+        if _matches(pins, root):
             if root.denial:
                 return False
             allowed = True
     return allowed
 
 
+def _check_hardlinks(api, stack, pins, roots):
+    leaf = pins[-1]
+    denials = [root for root in roots if root.denial]
+    if not denials or leaf.info.links <= 1:
+        return
+    if any(root.pins is False for root in denials):
+        raise PermissionError("Cannot verify all source hardlinks")
+    # Pin every sibling's canonical ancestors, not just the leaf identity:
+    # a public hardlink must not disguise membership in a denied directory.
+    links = api.hardlinks(leaf.path)
+    if len({_spelling(link) for link in links}) != leaf.info.links:
+        raise PermissionError("Source hardlink set changed")
+    for link in links:
+        # READ_ATTRIBUTES does not participate in sharing checks. Each sibling
+        # needs a read-access pin of its OWN name to prevent unlink/rename of
+        # that link while checking the rest (Windows sharing is name-specific).
+        siblings = _pin_chain(api, stack, _resolve(link, strict=True), payload=True)
+        if (_identity(siblings[-1].info) != _identity(leaf.info)
+                or any(_matches(siblings, root) for root in denials)):
+            raise PermissionError("Access denied by read policy")
+        _verify_chain(api, siblings)
+    if api.info(leaf.handle).links != leaf.info.links:
+        raise PermissionError("Source hardlink set changed")
+
+
 def source_version(source):
-    """Use the native handle's size/FILETIMEs, not stat/fstat conversions."""
+    """Track native size/FILETIMEs/link count, not stat/fstat conversions."""
     import msvcrt
 
     return _version(_API().info(msvcrt.get_osfhandle(source.fileno())))
+
+
+@contextmanager
+def image_source(source):
+    """Acquire a no-write-sharing stream from the already authorized handle."""
+    import msvcrt
+
+    api = _API()
+    original = msvcrt.get_osfhandle(source.fileno())
+    expected = api.info(original)
+    if _version(expected) != source._windows_authorized_version:
+        raise PermissionError("Image source changed after authorization")
+    with ExitStack() as stack:
+        handle = api.image_handle(original)
+        stack.callback(api.close, handle)
+        actual = api.info(handle)
+        if _identity(actual) != _identity(expected) or _version(actual) != _version(expected):
+            raise PermissionError("Image source changed before staging")
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        stack.pop_all()  # CRT owns the no-write-sharing handle.
+    try:
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with stream:
+        yield stream
 
 
 @contextmanager
@@ -261,13 +389,14 @@ def open_authorized(tool, path):
     api = _API()
     with ExitStack() as stack:
         roots = _snapshot_policy(tool, api, stack)
-        resolved = path.resolve(strict=True)
+        resolved = _resolve(path, strict=True)
         pins = _pin_chain(api, stack, resolved, payload=True)
         if not _authorized(tool, pins, roots):
             raise PermissionError("Access denied by read policy")
+        _check_hardlinks(api, stack, pins, roots)
         _policy_unchanged(api, stack, roots)
         _verify_chain(api, pins)
-        if _spelling(path.resolve(strict=True)) != _spelling(resolved):
+        if _spelling(_resolve(path, strict=True)) != _spelling(resolved):
             raise PermissionError("Path changed during read authorization")
         # Transfer only a duplicate to the CRT; the original leaf and the entire
         # ancestor/policy chains remain held until the consumer exits/cancels.
@@ -284,4 +413,5 @@ def open_authorized(tool, path):
             os.close(fd)
             raise
         with source:
+            source._windows_authorized_version = _version(pins[-1].info)
             yield source, all(root.pins is not False for root in roots)

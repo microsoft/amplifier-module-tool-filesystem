@@ -480,6 +480,15 @@ async def test_source_mutation_during_staging_emits_no_ref(tmp_path):
 
     async def mutate(*args, **kwargs):
         result = await ingest(*args, **kwargs)
+        if os.name == "nt":
+            # Windows excludes writers instead of trusting delayed timestamps.
+            # Witness the actual sharing violation, not an arbitrary ingest
+            # error, and ensure that even the attempted truncation did not run.
+            with pytest.raises(PermissionError) as refused:
+                target.write_bytes(b"changed-in-place")
+            assert refused.value.winerror == 32
+            assert target.read_bytes() == b"\x89PNG\r\n\x1a\noriginal"
+            raise refused.value
         target.write_bytes(b"changed-in-place")
         return result
 
@@ -487,7 +496,8 @@ async def test_source_mutation_during_staging_emits_no_ref(tmp_path):
     host = coordinator(media)
     result = await ReadTool({}, host).execute({"file_path": str(target)})
     assert not result.success
-    assert "source changed" in result.output["content"]
+    reason = "media validation or staging refused" if os.name == "nt" else "source changed"
+    assert reason in result.output["content"]
     assert "experimental.media.v1" not in result.output
     assert media.source.closed
     media.publish.assert_not_called()

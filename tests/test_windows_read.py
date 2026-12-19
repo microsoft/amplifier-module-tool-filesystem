@@ -67,10 +67,11 @@ def test_native_information_layout_and_timestamp_precision():
     assert C.sizeof(win.FILE_INFO) == 52
     first, second = info(), info()
     assert win._version(first) == win._version(second)
-    for field in ("size_high", "size_low"):
-        setattr(second, field, 1)
+    for field in ("size_high", "size_low", "links"):
+        before = getattr(second, field)
+        setattr(second, field, before + 1)
         assert win._version(first) != win._version(second)
-        setattr(second, field, 0)
+        setattr(second, field, before)
     for field in ("creation", "write"):
         getattr(second, field).low = 1
         assert win._version(first) != win._version(second)
@@ -164,17 +165,18 @@ def test_native_canonical_reparse_swap_never_admitted(tmp_path, image, monkeypat
         nonlocal swapped
         trigger = target if leaf else target.parent
         if path == trigger and not swapped:
-            swapped = True
             if leaf:
                 target.unlink()
-                target.symlink_to(secret / "image.png")
+                junction(target, secret)
             else:
                 target.parent.rename(tmp_path / "previous")
                 junction(target.parent, secret)
+            assert trigger.lstat().st_file_attributes & win.REPARSE_POINT
+            swapped = True
         return original(api, path, **kwargs)
 
     monkeypatch.setattr(win._API, "open", race)
-    with pytest.raises((OSError, ValueError)):
+    with pytest.raises(PermissionError, match="Reparse point"):
         with ReadTool({}, coordinator())._open_authorized(target):
             pytest.fail("canonical reparse point admitted")
     assert swapped
@@ -240,14 +242,300 @@ def test_native_ordinary_hardlink_and_resolved_junction_allowed(tmp_path, image)
 
 
 @native
-@pytest.mark.parametrize("kind", ["directory", "NUL", "pipe", "ADS"])
+@pytest.mark.parametrize("kind", ["directory", "NUL", "pipe", "globalroot", "volume"])
 def test_native_nonregular_namespace_refusal(tmp_path, image, kind):
     target = {"directory": tmp_path, "NUL": Path("NUL"),
               "pipe": Path(r"\\.\pipe\amp-fs-nonexistent"),
-              "ADS": Path(str(image) + ":alternate")}[kind]
+              "globalroot": Path(r"\\?\GLOBALROOT\Device\HarddiskVolume1\image.png"),
+              "volume": Path(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\image.png")}[kind]
     with pytest.raises((OSError, ValueError)):
         with ReadTool({}, coordinator())._open_authorized(target):
             pytest.fail("nonregular object admitted")
+
+
+@native
+@pytest.mark.asyncio
+async def test_native_existing_ads_refused(image):
+    ads = Path(str(image) + ":hidden")
+    payload = image.read_bytes()
+    ads.write_bytes(payload)
+    assert ads.exists() and ads.read_bytes() == payload  # Real NTFS ADS, not ENOENT.
+    reader = ReadTool({}, coordinator(RecordingMedia()))
+    with pytest.raises(ValueError, match="filesystem disk paths"):
+        with reader._open_authorized(ads):
+            pytest.fail("existing ADS admitted")
+    result = await reader.execute({"file_path": str(ads)})
+    assert not result.success and result.error["type"] == "ValueError"
+
+
+@native
+@pytest.mark.parametrize("prefix", [
+    r"\\.\C:\Windows", r"\\?\GLOBALROOT\Device", r"\\?\PIPE\name",
+    r"\\?\Volume{00000000-0000-0000-0000-000000000000}",
+])
+def test_native_device_prefix_rejected_before_open(prefix, monkeypatch):
+    api = win._API()
+    monkeypatch.setattr(api, "CreateFileW", lambda *a: pytest.fail("device reached CreateFileW"))
+    with pytest.raises(ValueError, match="filesystem disk paths"):
+        api.open(Path(prefix))
+
+
+@native
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extended", ["target", "policy", "long"])
+async def test_native_extended_dos_and_long_paths(tmp_path, image, extended):
+    policy = str(tmp_path)
+    if extended == "long":
+        directory = Path(win._native_path(tmp_path / ("a" * 120) / ("b" * 120)))
+        directory.mkdir(parents=True)
+        target = directory / "long-image.png"
+        target.write_bytes(image.read_bytes())
+        assert len(str(target)) > 260
+    else:
+        target = image
+    request = win._native_path(target) if extended != "policy" else str(target)
+    if extended == "policy":
+        policy = win._native_path(tmp_path)
+    media = RecordingMedia()
+    result = await ReadTool({"allowed_read_paths": [policy]}, coordinator(media)).execute(
+        {"file_path": request}
+    )
+    assert result.success, result
+    assert media.observed == image.read_bytes()
+
+
+@native
+def test_native_extended_unc_normalization():
+    # A remote SMB share is not a test prerequisite. Exercise the exact same
+    # path conversion used by native final_path/open/policy comparisons.
+    ordinary = Path(r"\\server\share\folder\image.png")
+    assert win._disk_path(r"\\?\UNC\server\share\folder\image.png") == ordinary
+    assert win._native_path(ordinary) == r"\\?\UNC\server\share\folder\image.png"
+
+
+@native
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_kind", ["directory", "junction", "case", "none"])
+async def test_native_public_hardlink_cannot_escape_denied_directory(tmp_path, image, denied_kind):
+    private = tmp_path / "private"
+    private.mkdir()
+    secret = private / "secret.png"
+    image.rename(secret)
+    public = tmp_path / "public.png"
+    os.link(secret, public)
+    denied = private
+    if denied_kind == "junction":
+        denied = tmp_path / "private-alias"
+        junction(denied, private)
+    elif denied_kind == "case":
+        denied = Path(str(private).swapcase())
+    elif denied_kind == "none":
+        denied = tmp_path / "unrelated"
+        denied.mkdir()
+    media = RecordingMedia()
+    reader = ReadTool({"allowed_read_paths": [str(tmp_path)],
+                       "denied_read_paths": [str(denied)]}, coordinator(media))
+    assert reader._is_allowed(public)  # The preliminary pathname check cannot see this.
+    result = await reader.execute({"file_path": str(public)})
+    assert result.success is (denied_kind == "none"), result
+    if denied_kind == "none":
+        assert media.observed == secret.read_bytes()
+    else:
+        assert media.calls == []
+        assert str(private) not in str(result)  # Do not leak private policy paths.
+    public.unlink()
+    secret.unlink()
+
+
+@native
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["enumeration", "incomplete", "different-file", "unreadable"])
+async def test_native_hardlink_enumeration_must_be_complete(tmp_path, image, monkeypatch, failure):
+    os.link(image, tmp_path / "copy.png")
+    denied = tmp_path / "unrelated"
+    denied.mkdir()
+    if failure == "enumeration":
+        def unavailable(*args):
+            raise PermissionError("Cannot verify all source hardlinks")
+        monkeypatch.setattr(win._API, "hardlinks", unavailable)
+    elif failure == "incomplete":
+        monkeypatch.setattr(win._API, "hardlinks", lambda *a: [image])
+    elif failure == "different-file":
+        other = tmp_path / "other"
+        other.write_bytes(b"decoy")
+        monkeypatch.setattr(win._API, "hardlinks", lambda *a: [image, other])
+    else:
+        original = win._API.open
+        def inaccessible(api, path, **kwargs):
+            if path == denied:
+                raise PermissionError("Cannot verify policy")
+            return original(api, path, **kwargs)
+        monkeypatch.setattr(win._API, "open", inaccessible)
+    media = RecordingMedia()
+    result = await ReadTool({"denied_read_paths": [str(denied)]}, coordinator(media)).execute(
+        {"file_path": str(image)}
+    )
+    assert not result.success
+    assert media.calls == []
+    image.unlink()
+    (tmp_path / "copy.png").unlink()
+
+
+@native
+@pytest.mark.asyncio
+async def test_native_open_writer_refuses_image_but_text_log_remains_readable(tmp_path, image):
+    api = win._API()
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    kernel.WriteFile.argtypes = [win.HANDLE, C.c_void_p, win.DWORD, C.POINTER(win.DWORD), C.c_void_p]
+    kernel.WriteFile.restype = win.BOOL
+    log = tmp_path / "active.log"
+    log.write_text("active log\n")
+    for path in (image, log):
+        # Existing writable handle shares reads/writes but not delete, just like
+        # a live editor/logger. No timestamps need change for this exclusion.
+        writer = api.CreateFileW(win._native_path(path), 0x40000000, 3, None, 3, 0, None)
+        assert writer != win.INVALID_HANDLE_VALUE, C.WinError(C.get_last_error())
+        try:
+            if path == log:
+                written = win.DWORD()
+                assert kernel.WriteFile(writer, b"updated log\n", 12, C.byref(written), None)
+                assert written.value == 12  # Write while the logger stays open.
+            media = RecordingMedia()
+            result = await ReadTool({}, coordinator(media)).execute({"file_path": str(path)})
+            if path == image:
+                assert not result.success
+                assert "image source is busy or unavailable" in result.output["content"]
+                assert media.calls == []
+            else:
+                assert result.success and "updated log" in result.output["content"]
+        finally:
+            api.close(writer)
+    # No leaked narrower handle after refusal; retry succeeds when writer exits.
+    assert (await ReadTool({}, coordinator(RecordingMedia())).execute({"file_path": str(image)})).success
+
+
+@native
+@pytest.mark.asyncio
+async def test_native_image_staging_blocks_new_writers_and_closes_handle(image, monkeypatch):
+    media = RecordingMedia()
+    ingest = media.ingest
+    observed = False
+    api = win._API()
+    async def protected(value, **kwargs):
+        nonlocal observed
+        for path in (image, image.with_name("alias.png")):
+            # Opening either name for writing must fail while ingest awaits.
+            writer = api.CreateFileW(win._native_path(path), 0x40000000, 3, None, 3, 0, None)
+            if writer != win.INVALID_HANDLE_VALUE:
+                api.close(writer)
+                pytest.fail("writer admitted during image staging")
+            assert C.get_last_error() == 32  # ERROR_SHARING_VIOLATION
+        observed = True
+        return await ingest(value, **kwargs)
+    os.link(image, image.with_name("alias.png"))
+    media.ingest = protected
+    # ReOpenFile is handle-relative; no payload pathname may be reopened.
+    original = win._API.image_handle
+    def reopen(api, handle):
+        result = original(api, handle)
+        monkeypatch.setattr(win._API, "open", lambda *a, **k: pytest.fail("late pathname open"))
+        return result
+    monkeypatch.setattr(win._API, "image_handle", reopen)
+    result = await ReadTool({}, coordinator(media)).execute({"file_path": str(image)})
+    assert result.success, result
+    assert observed and media.observed == image.read_bytes()
+    image.unlink()
+    image.with_name("alias.png").unlink()
+
+
+@native
+def test_native_hardlink_siblings_pinned_and_growth_detected(tmp_path, image):
+    alias = tmp_path / "copy.png"
+    os.link(image, alias)
+    denied = tmp_path / "private"
+    denied.mkdir()
+    reader = ReadTool({"denied_read_paths": [str(denied)]}, coordinator())
+    with reader._open_authorized(image) as (source, _):
+        with pytest.raises(OSError) as refusal:
+            alias.unlink()
+        assert refusal.value.winerror == 32
+        before = reader._source_version(source)
+        # Windows still permits adding names. Versioning must detect growth,
+        # rather than assume that no-delete sharing locks the entire link set.
+        os.link(image, denied / "new-link.png")
+        assert before != reader._source_version(source)
+    alias.unlink()
+
+
+@native
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["readiness", "ingest"])
+async def test_native_hardlink_growth_cannot_skip_image_policy(tmp_path, image, phase):
+    alias = tmp_path / "copy.png"
+    os.link(image, alias)
+    denied = tmp_path / "private"
+    denied.mkdir()
+    media = RecordingMedia()
+    ingest, report = media.ingest, media.report
+    if phase == "readiness":
+        def add_link(*args, **kwargs):
+            os.link(image, denied / "new-link.png")
+            return report(*args, **kwargs)
+        media.report = add_link
+    else:
+        async def add_during_ingest(*args, **kwargs):
+            result = await ingest(*args, **kwargs)
+            os.link(image, denied / "new-link.png")
+            return result
+        media.ingest = add_during_ingest
+    host = coordinator(media)
+    result = await ReadTool({"denied_read_paths": [str(denied)]}, host).execute(
+        {"file_path": str(image)}
+    )
+    assert (denied / "new-link.png").exists()  # The mutation actually happened.
+    assert not result.success
+    assert "experimental.media.v1" not in result.output
+    if phase == "readiness":
+        assert media.calls == []
+    else:
+        assert "source changed" in result.output["content"]
+    host.hooks.emit.assert_not_called()
+    alias.unlink()
+
+
+@native
+def test_native_partial_enumeration_refuses_and_closes_find_handle(tmp_path, image, monkeypatch):
+    os.link(image, tmp_path / "copy.png")
+    api = win._API()
+    closed = []
+    original_close = api.FindClose
+    def close(handle):
+        closed.append(handle)
+        return original_close(handle)
+    def incomplete(*args):
+        C.set_last_error(234)  # ERROR_MORE_DATA is NOT successful end-of-enumeration.
+        return False
+    monkeypatch.setattr(api, "FindClose", close)
+    monkeypatch.setattr(api, "FindNextFileNameW", incomplete)
+    with pytest.raises(PermissionError, match="Cannot verify all source hardlinks"):
+        api.hardlinks(image)
+    assert len(closed) == 1
+
+
+@native
+def test_native_policy_resolution_exception_does_not_disclose_private_path(tmp_path, image, monkeypatch):
+    private = tmp_path / "unrequested-private-policy"
+    original = Path.resolve
+    def unavailable(path, *args, **kwargs):
+        if path == private:
+            raise OSError(5, "private OS error", str(private))
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "resolve", unavailable)
+    reader = ReadTool({"denied_read_paths": [str(private)]}, coordinator())
+    with pytest.raises(PermissionError, match="Cannot verify Windows read path") as refusal:
+        with reader._open_authorized(image):
+            pytest.fail("unverifiable policy resolved")
+    assert str(private) not in str(refusal.value)
 
 
 @native
