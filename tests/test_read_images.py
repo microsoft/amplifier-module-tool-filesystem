@@ -16,6 +16,8 @@ from amplifier_module_tool_filesystem.read import ReadTool
 SECURE_OPENS = (os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
                 and hasattr(os, "O_DIRECTORY")
                 and (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")))
+POSIX_SECURE_OPENS = SECURE_OPENS
+SECURE_OPENS = os.name == "nt" or SECURE_OPENS
 
 
 def coordinator(capability=None, mention=None):
@@ -71,7 +73,7 @@ def test_authorized_regular_descriptor_and_symlink(tmp_path):
     assert source.closed
 
 
-@pytest.mark.skipif(not SECURE_OPENS, reason="descriptor-relative race primitives unavailable")
+@pytest.mark.skipif(not POSIX_SECURE_OPENS, reason="POSIX descriptor-relative race injection")
 @pytest.mark.parametrize("replacement", ["leaf_symlink", "leaf_file", "parent_symlink"])
 def test_replacement_races_never_read_payload(tmp_path, monkeypatch, replacement):
     public, private = tmp_path / "public", tmp_path / "private"
@@ -422,6 +424,7 @@ async def test_media_validation_refusals_are_not_raw_fallback(tmp_path, message)
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX primitive fallback; Windows has native handles")
 async def test_unqualified_platform_never_ingests(tmp_path, monkeypatch):
     target = tmp_path / "image.png"
     target.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -458,7 +461,7 @@ async def test_binary_gif_truthful_without_media_capability(
     result = await ReadTool({}, host).execute({"file_path": str(target)})
     reason = (
         "compatible session media handling is not installed"
-        if SECURE_OPENS and not unsupported_descriptors
+        if os.name == "nt" or SECURE_OPENS and not unsupported_descriptors
         else "secure descriptor-bound image reads are unsupported on this platform"
     )
     assert not result.success and result.error["type"] == "ImageUnavailable"
@@ -477,6 +480,15 @@ async def test_source_mutation_during_staging_emits_no_ref(tmp_path):
 
     async def mutate(*args, **kwargs):
         result = await ingest(*args, **kwargs)
+        if os.name == "nt":
+            # Windows excludes writers instead of trusting delayed timestamps.
+            # Witness the actual sharing violation, not an arbitrary ingest
+            # error, and ensure that even the attempted truncation did not run.
+            with pytest.raises(PermissionError) as refused:
+                target.write_bytes(b"changed-in-place")
+            assert refused.value.winerror == 32
+            assert target.read_bytes() == b"\x89PNG\r\n\x1a\noriginal"
+            raise refused.value
         target.write_bytes(b"changed-in-place")
         return result
 
@@ -484,7 +496,8 @@ async def test_source_mutation_during_staging_emits_no_ref(tmp_path):
     host = coordinator(media)
     result = await ReadTool({}, host).execute({"file_path": str(target)})
     assert not result.success
-    assert "source changed" in result.output["content"]
+    reason = "media validation or staging refused" if os.name == "nt" else "source changed"
+    assert reason in result.output["content"]
     assert "experimental.media.v1" not in result.output
     assert media.source.closed
     media.publish.assert_not_called()
@@ -516,7 +529,7 @@ async def test_oversize_sparse_file_is_not_materialized_by_reader(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not SECURE_OPENS, reason="descriptor-relative race primitives unavailable")
+@pytest.mark.skipif(not POSIX_SECURE_OPENS, reason="POSIX descriptor-relative race injection")
 async def test_aba_alias_denial_uses_held_inode_not_decoy_path(tmp_path, monkeypatch):
     target, secret = tmp_path / "target.png", tmp_path / "secret.png"
     target.write_bytes(b"\x89PNG\r\n\x1a\npublic")
@@ -550,7 +563,7 @@ async def test_aba_alias_denial_uses_held_inode_not_decoy_path(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(not SECURE_OPENS, reason="descriptor-relative race primitives unavailable")
+@pytest.mark.skipif(not POSIX_SECURE_OPENS, reason="POSIX descriptor-relative race injection")
 async def test_policy_root_retarget_during_open_is_refused(tmp_path, monkeypatch):
     allowed = tmp_path / "allowed"
     allowed.mkdir()
@@ -623,7 +636,7 @@ async def test_malformed_ingestion_result_emits_no_ref(tmp_path, mutation):
     host.hooks.emit.assert_not_called()
 
 
-@pytest.mark.skipif(not SECURE_OPENS, reason="descriptor-relative primitives unavailable")
+@pytest.mark.skipif(not POSIX_SECURE_OPENS, reason="POSIX descriptor-relative race injection")
 @pytest.mark.parametrize("failure", ["open", "body"])
 def test_all_descriptors_closed_after_failure(tmp_path, monkeypatch, failure):
     target = tmp_path / "file"
@@ -650,6 +663,7 @@ def test_all_descriptors_closed_after_failure(tmp_path, monkeypatch, failure):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX primitive fallback; Windows has native handles")
 async def test_no_search_handle_primitives_keeps_text_but_disables_images(tmp_path, monkeypatch):
     text, image = tmp_path / "text", tmp_path / "image.png"
     text.write_text("readable")
@@ -665,6 +679,7 @@ async def test_no_search_handle_primitives_keeps_text_but_disables_images(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="POSIX stat injection; native equivalent in Windows tests")
 async def test_unsearchable_denied_root_preserves_text_not_media(tmp_path, monkeypatch):
     denied = tmp_path / "restricted" / "secret"
     text, image = tmp_path / "text", tmp_path / "image.png"

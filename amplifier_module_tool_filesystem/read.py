@@ -73,12 +73,20 @@ Read multiple potentially useful files in parallel in one response."""
         If allowed_read_paths is None, all reads are permitted (default).
         Otherwise, checks if path is within any allowed directory or its subdirectories.
         """
-        resolved_path = path.resolve()
+        resolve = Path.resolve
+        if os.name == "nt":
+            from ._windows_read import _native_path, _resolve
+
+            resolve = _resolve
+        resolved_path = resolve(path)
         def resolve_policy(value):
             root = Path(value).expanduser()
             if not root.is_absolute() and self.working_dir:
                 root = Path(self.working_dir) / root
-            return root.resolve()
+            try:
+                return resolve(root)
+            except (OSError, RuntimeError):
+                raise PermissionError("Cannot verify read policy root") from None
 
         def contains(root, *, denial=False):
             if resolved_path.is_relative_to(root):
@@ -90,7 +98,13 @@ Read multiple potentially useful files in parallel in one response."""
                                    != unicodedata.normalize('NFC', str(root)).casefold()):
                     continue
                 try:
-                    if candidate.samefile(root):
+                    # Canonical comparison names omit the extended prefix, but
+                    # OS lookups must retain literal trailing dots/spaces.
+                    if os.name == "nt":
+                        same = Path(_native_path(candidate)).samefile(_native_path(root))
+                    else:
+                        same = candidate.samefile(root)
+                    if same:
                         return True
                 except OSError:
                     pass
@@ -130,6 +144,12 @@ Read multiple potentially useful files in parallel in one response."""
         Platforms without directory-relative no-follow opens retain ordinary
         text reads, but must not enable the media path.
         """
+        if os.name == "nt":
+            from ._windows_read import open_authorized
+
+            with open_authorized(self, path) as opened:
+                yield opened
+            return
         policy = self._snapshot_policy()
         resolved = path.resolve(strict=True)
         if not self._is_allowed(resolved):
@@ -251,6 +271,13 @@ Read multiple potentially useful files in parallel in one response."""
     def _file_version(info):
         return (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
+    def _source_version(self, source):
+        if os.name == "nt":
+            from ._windows_read import source_version
+
+            return source_version(source)
+        return self._file_version(os.fstat(source.fileno()))
+
     @staticmethod
     def _image_kind(header: bytes) -> str | None:
         """Recognize image bytes, never infer a file's contents from its suffix.
@@ -305,15 +332,23 @@ Read multiple potentially useful files in parallel in one response."""
             )
             if not isinstance(readiness, dict) or readiness.get("enabled") is not True:
                 return self._image_unavailable(path, "session media delivery is not enabled")
-            before = os.fstat(source.fileno())
-            staged = await media.ingest(
-                {"stream": source, "mime": kind}, source_format="image-bytes",
-                origin=None, policy=None,
-            )
-            # The host-bound origin resolver supplies the actual call identity.
-            # Tool arguments (including extra origin/id/policy fields) never do.
-            if self._file_version(before) != self._file_version(os.fstat(source.fileno())):
-                return self._image_unavailable(path, "source changed during image ingestion")
+            with ExitStack() as stack:
+                if os.name == "nt":
+                    from ._windows_read import image_source
+
+                    try:
+                        source = stack.enter_context(image_source(source))
+                    except OSError:
+                        return self._image_unavailable(path, "image source is busy or unavailable")
+                before = self._source_version(source)
+                staged = await media.ingest(
+                    {"stream": source, "mime": kind}, source_format="image-bytes",
+                    origin=None, policy=None,
+                )
+                # The host-bound origin resolver supplies the actual call identity.
+                # Tool arguments (including extra origin/id/policy fields) never do.
+                if before != self._source_version(source):
+                    return self._image_unavailable(path, "source changed during image ingestion")
             ref = staged["value"]
             if (not isinstance(ref, dict) or staged["staged_refs"] != [ref]
                     or set(ref) != {"v", "session_id", "sha256", "mime", "bytes",
@@ -390,7 +425,16 @@ Read multiple potentially useful files in parallel in one response."""
                 path = Path(self.working_dir) / path
 
         # Check if path is allowed for reading
-        if not self._is_allowed(path):
+        try:
+            allowed = self._is_allowed(path)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Resolution errors can contain unrequested private policy paths.
+            error_msg = "Cannot verify read path or policy root"
+            return ToolResult(
+                success=False, output=error_msg,
+                error={"message": error_msg, "type": type(exc).__name__},
+            )
+        if not allowed:
             error_msg = f"Access denied: {file_path} is not within allowed read paths"
             return ToolResult(
                 success=False,
