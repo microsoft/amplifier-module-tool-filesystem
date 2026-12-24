@@ -363,6 +363,12 @@ async def test_image_stream_identity_ref_only_and_no_publication(tmp_path, kind,
     assert ref["sha256"] == hashlib.sha256(data).hexdigest()
     assert (ref["width"], ref["height"], ref["bytes"]) == (3, 2, len(data))
     assert ref["provenance"]["id"] == "actual-call"
+    assert result.output["content"] == (
+        "Image staged. Its pixels accompany this tool result when the "
+        "session delivers them; if no image is attached, treat it as not seen."
+    )
+    assert "not been sent" not in result.output["content"].lower()
+    assert "no pixels" not in result.output["content"].lower()
     assert result.model_dump().get("content") is None
     serialized = json.dumps(result.model_dump())
     assert "original-encoded-observation" not in serialized

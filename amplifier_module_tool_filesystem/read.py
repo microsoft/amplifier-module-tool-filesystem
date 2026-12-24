@@ -366,7 +366,10 @@ Read multiple potentially useful files in parallel in one response."""
         )
         return ToolResult(success=True, output={
             "file_path": str(path), "is_image": True,
-            "content": "Static image staged for post-hook acceptance; pixels have not been sent.",
+            "content": (
+                "Image staged. Its pixels accompany this tool result when the "
+                "session delivers them; if no image is attached, treat it as not seen."
+            ),
             "experimental.media.v1": {"refs": [ref]},
         })
 
